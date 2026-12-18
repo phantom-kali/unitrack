@@ -8,8 +8,7 @@ const state = {
 	selectedUnitId: null,
 	filterType: 'all',
 	filterMode: 'all',
-	searchQuery: '',
-	sidebarOpen: false
+	searchQuery: ''
 };
 
 const TYPE_LABELS = {
@@ -22,6 +21,11 @@ const MODE_LABELS = {
 	online: 'Online',
 	takeaway: 'Takeaway',
 	sit_in: 'Sit-In'
+};
+
+const ROLE_LABELS = {
+	admin: 'Coordinator',
+	class_rep: 'Class Rep'
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -40,7 +44,7 @@ function showToast(msg) {
 	el.textContent = msg;
 	el.classList.remove('hidden');
 	clearTimeout(showToast._t);
-	showToast._t = setTimeout(() => el.classList.add('hidden'), 2800);
+	showToast._t = setTimeout(() => el.classList.add('hidden'), 2600);
 }
 
 function showBanner(msg) {
@@ -50,7 +54,7 @@ function showBanner(msg) {
 		el.innerHTML = '';
 		return;
 	}
-	el.innerHTML = `<span>${esc(msg)}</span><button type="button" class="btn btn-sm btn-outline" id="bannerRetryBtn">Retry</button>`;
+	el.innerHTML = `<span>${esc(msg)}</span><button type="button" class="btn btn-sm btn-outline" id="bannerRetryBtn">Try again</button>`;
 	el.classList.remove('hidden');
 	$('#bannerRetryBtn')?.addEventListener('click', () => loadOverview(state.selectedCourseId));
 }
@@ -63,8 +67,8 @@ async function apiFetch(url, options = {}) {
 	const contentType = res.headers.get('content-type') || '';
 	const payload = contentType.includes('application/json') ? await res.json() : null;
 	if (!res.ok) {
-		const detail = payload?.detail || res.statusText || 'Request failed';
-		throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
+		const detail = payload?.detail;
+		throw new Error(typeof detail === 'string' ? detail : 'Something went wrong. Please try again.');
 	}
 	return payload;
 }
@@ -72,7 +76,7 @@ async function apiFetch(url, options = {}) {
 function formatDateTime(iso) {
 	if (!iso) return 'No deadline';
 	const d = new Date(iso);
-	if (Number.isNaN(d.getTime())) return iso;
+	if (Number.isNaN(d.getTime())) return '';
 	return new Intl.DateTimeFormat('en-US', {
 		weekday: 'short',
 		month: 'short',
@@ -82,6 +86,13 @@ function formatDateTime(iso) {
 	}).format(d);
 }
 
+function formatShortDate(iso) {
+	if (!iso) return '';
+	const d = new Date(iso);
+	if (Number.isNaN(d.getTime())) return '';
+	return new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' }).format(d);
+}
+
 function toLocalInputValue(iso) {
 	const d = iso ? new Date(iso) : new Date(Date.now() + 3 * 86400_000);
 	if (Number.isNaN(d.getTime())) return '';
@@ -89,31 +100,52 @@ function toLocalInputValue(iso) {
 	return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-function getDeadlineStatus(iso) {
+function getDeadlineInfo(iso) {
 	const d = new Date(iso);
 	const diffMs = d.getTime() - Date.now();
 	const diffHours = diffMs / 3_600_000;
 	if (diffMs < 0) {
-		const pastDays = Math.max(1, Math.floor(Math.abs(diffHours) / 24));
-		return { label: pastDays > 1 ? `Past (${pastDays}d ago)` : 'Past deadline', cls: 'badge-past', past: true };
+		return {
+			short: 'Done',
+			label: 'Past',
+			badgeCls: 'badge-past',
+			slotCls: 'slot-done',
+			tlCls: 'tl-ok',
+			bucket: 'done'
+		};
 	}
-	if (diffHours <= 24) {
+	if (diffHours <= 48) {
 		const hrs = Math.max(1, Math.round(diffHours));
-		return { label: `Due in ${hrs}h`, cls: 'badge-urgent', past: false };
+		const short = hrs < 24 ? `${hrs}h left` : `${Math.ceil(diffHours / 24)}d left`;
+		return {
+			short,
+			label: `Due in ${short.replace(' left', '')}`,
+			badgeCls: 'badge-urgent',
+			slotCls: 'slot-urgent',
+			tlCls: 'tl-urgent',
+			bucket: 'soon'
+		};
 	}
-	if (diffHours <= 72) {
+	if (diffHours <= 168) {
 		const days = Math.ceil(diffHours / 24);
-		return { label: `Due in ${days}d`, cls: 'badge-soon', past: false };
+		return {
+			short: `${days}d left`,
+			label: `Due in ${days}d`,
+			badgeCls: 'badge-soon',
+			slotCls: 'slot-soon',
+			tlCls: 'tl-soon',
+			bucket: 'soon'
+		};
 	}
 	const days = Math.round(diffHours / 24);
-	return { label: `In ${days} days`, cls: 'badge-ok', past: false };
-}
-
-function formatBytes(bytes) {
-	if (!bytes) return '';
-	if (bytes < 1024) return `${bytes} B`;
-	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-	return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+	return {
+		short: formatShortDate(iso),
+		label: `In ${days} days`,
+		badgeCls: 'badge-ok',
+		slotCls: 'slot-ok',
+		tlCls: 'tl-ok',
+		bucket: 'upcoming'
+	};
 }
 
 function isClassRep() {
@@ -136,6 +168,25 @@ function getSelectedSemester() {
 	return sems.find((s) => s.id === state.selectedSemesterId) || sems[0] || null;
 }
 
+function persistSelection() {
+	try {
+		if (state.selectedCourseId) localStorage.setItem('unitrack_course', String(state.selectedCourseId));
+		if (state.selectedYearId) localStorage.setItem('unitrack_year', String(state.selectedYearId));
+		if (state.selectedSemesterId) localStorage.setItem('unitrack_sem', String(state.selectedSemesterId));
+	} catch {}
+}
+
+function restoreSavedSelection() {
+	try {
+		const c = Number(localStorage.getItem('unitrack_course'));
+		const y = Number(localStorage.getItem('unitrack_year'));
+		const s = Number(localStorage.getItem('unitrack_sem'));
+		if (c) state.selectedCourseId = c;
+		if (y) state.selectedYearId = y;
+		if (s) state.selectedSemesterId = s;
+	} catch {}
+}
+
 function ensureValidSelection() {
 	const course = state.activeCourse;
 	if (!course) {
@@ -147,7 +198,6 @@ function ensureValidSelection() {
 	state.selectedCourseId = course.id;
 	const years = course.academic_years || [];
 	if (!years.some((y) => y.id === state.selectedYearId)) {
-		// Default to the first year that has units (so populated demo semester opens immediately)
 		const populatedYear = years.find((y) => (y.semesters || []).some((s) => (s.units || []).length > 0));
 		state.selectedYearId = (populatedYear || years[0])?.id ?? null;
 	}
@@ -162,6 +212,7 @@ function ensureValidSelection() {
 	if (state.selectedUnitId && !units.some((u) => u.id === state.selectedUnitId)) {
 		state.selectedUnitId = null;
 	}
+	persistSelection();
 }
 
 async function loadAuth() {
@@ -182,12 +233,12 @@ async function loadOverview(courseId = state.selectedCourseId) {
 		state.activeCourse = data.active_course || null;
 		ensureValidSelection();
 		renderAll();
-	} catch (err) {
-		showBanner(`Could not load course data: ${err.message}`);
+	} catch {
+		showBanner('Unable to load your schedule. Check your connection and try again.');
 	}
 }
 
-/* ================= MODAL ENGINE ================= */
+/* ================= MODAL ================= */
 
 function openModal(title, htmlContent, onBind) {
 	$('#modalTitle').textContent = title;
@@ -204,10 +255,11 @@ function closeModal() {
 	document.body.style.overflow = '';
 }
 
-/* ================= RENDERING ================= */
+/* ================= TOPBAR ================= */
 
 function renderTopbar() {
 	const courseWrap = $('#topbarCourseWrap');
+	const rep = isClassRep();
 	if (state.courses.length > 0) {
 		courseWrap.innerHTML = `
 			<select id="topCourseSelect" class="course-select" aria-label="Select course">
@@ -218,6 +270,15 @@ function renderTopbar() {
 					)
 					.join('')}
 			</select>
+			${
+				rep
+					? `<div class="inline-crud">
+						<button type="button" class="icon-btn icon-btn-sm" id="topAddCourseBtn" title="Add course" aria-label="Add course">+</button>
+						<button type="button" class="icon-btn icon-btn-sm" id="topEditCourseBtn" title="Edit course" aria-label="Edit course">✎</button>
+						<button type="button" class="icon-btn icon-btn-sm" id="topDelCourseBtn" title="Delete course" aria-label="Delete course">×</button>
+					</div>`
+					: ''
+			}
 		`;
 		$('#topCourseSelect')?.addEventListener('change', (e) => {
 			state.selectedUnitId = null;
@@ -225,28 +286,27 @@ function renderTopbar() {
 			state.selectedSemesterId = null;
 			loadOverview(Number(e.target.value));
 		});
+		$('#topAddCourseBtn')?.addEventListener('click', () => openCourseModal());
+		$('#topEditCourseBtn')?.addEventListener('click', () => state.activeCourse && openCourseModal(state.activeCourse));
+		$('#topDelCourseBtn')?.addEventListener('click', () => state.activeCourse && confirmDeleteCourse(state.activeCourse));
 	} else {
 		courseWrap.innerHTML = '';
 	}
 
 	const quickUploadBtn = $('#quickUploadBtn');
 	const hasUnits = (getSelectedSemester()?.units || []).length > 0;
-	if (canUpload() && hasUnits) {
-		quickUploadBtn.classList.remove('hidden');
-	} else {
-		quickUploadBtn.classList.add('hidden');
-	}
+	quickUploadBtn.classList.toggle('hidden', !(canUpload() && hasUnits));
 
 	const mobileUploadLabel = $('#mobileUploadNavLabel');
 	if (mobileUploadLabel) {
-		mobileUploadLabel.textContent = canUpload() ? 'Upload' : 'Rep Login';
+		mobileUploadLabel.textContent = canUpload() ? 'Upload' : 'Rep Sign In';
 	}
 
 	const authEl = $('#authControls');
-	if (isClassRep()) {
+	if (rep) {
 		authEl.innerHTML = `
 			<button type="button" id="manageAccountsBtn" class="rep-pill" title="Manage Class-Rep Accounts">
-				<span>${esc(state.user.username)}</span>
+				<span>${esc(state.user.full_name.split(' ')[0])}</span>
 			</button>
 			<button type="button" id="logoutBtn" class="btn btn-sm btn-outline">Sign out</button>
 		`;
@@ -258,188 +318,85 @@ function renderTopbar() {
 			renderAll();
 		});
 	} else {
-		authEl.innerHTML = `<button type="button" id="loginBtn" class="btn btn-sm btn-outline">Class Rep Login</button>`;
+		authEl.innerHTML = `<button type="button" id="loginBtn" class="btn btn-sm btn-outline">Class Rep</button>`;
 		$('#loginBtn')?.addEventListener('click', openLoginModal);
 	}
 }
 
-function renderSidebar() {
-	const el = $('#sidebarContent');
-	const course = state.activeCourse;
-	const rep = isClassRep();
+/* ================= VISUAL HELPERS ================= */
 
-	if (!course) {
-		el.innerHTML = `
-			<div class="sidebar-section-head">
-				<span class="sidebar-label">Courses</span>
-				${rep ? `<button type="button" class="btn btn-sm btn-primary" id="sbAddCourseBtn">+ Course</button>` : ''}
+function renderProgressRing(doneCount, soonCount, upcomingCount) {
+	const total = doneCount + soonCount + upcomingCount;
+	const r = 34;
+	const C = 2 * Math.PI * r;
+	if (total === 0) {
+		return `
+			<div class="ring-wrap">
+				<svg class="ring-svg" viewBox="0 0 84 84" aria-hidden="true">
+					<circle class="ring-track" cx="42" cy="42" r="${r}" />
+				</svg>
+				<div class="ring-center">
+					<span class="ring-num">0</span>
+					<span class="ring-lbl">Tasks</span>
+				</div>
 			</div>
-			<p class="field-hint" style="padding: 0 6px;">No courses created yet.</p>
 		`;
-		$('#sbAddCourseBtn')?.addEventListener('click', () => openCourseModal());
-		return;
 	}
 
-	const years = course.academic_years || [];
-	el.innerHTML = `
-		<div>
-			<div class="sidebar-section-head" style="margin-bottom: 8px;">
-				<span class="sidebar-label">Course</span>
+	const doneLen = (doneCount / total) * C;
+	const soonLen = (soonCount / total) * C;
+	const upLen = (upcomingCount / total) * C;
+
+	return `
+		<div class="ring-wrap" role="img" aria-label="${total} total assessments: ${doneCount} completed, ${soonCount} due this week, ${upcomingCount} upcoming">
+			<svg class="ring-svg" viewBox="0 0 84 84" aria-hidden="true">
+				<circle class="ring-track" cx="42" cy="42" r="${r}" />
 				${
-					rep
-						? `<div class="inline-crud">
-							<button type="button" class="icon-btn icon-btn-sm" id="sbAddCourseBtn" title="Add course" aria-label="Add course">+</button>
-							<button type="button" class="icon-btn icon-btn-sm" id="sbEditCourseBtn" title="Edit course" aria-label="Edit course">✎</button>
-							<button type="button" class="icon-btn icon-btn-sm" id="sbDeleteCourseBtn" title="Delete course" aria-label="Delete course">×</button>
-						</div>`
+					doneLen > 0
+						? `<circle class="ring-fill-done" cx="42" cy="42" r="${r}" stroke-dasharray="${doneLen} ${C}" stroke-dashoffset="0" />`
 						: ''
 				}
+				${
+					soonLen > 0
+						? `<circle class="ring-fill-soon" cx="42" cy="42" r="${r}" stroke-dasharray="${soonLen} ${C}" stroke-dashoffset="${-doneLen}" />`
+						: ''
+				}
+				${
+					upLen > 0
+						? `<circle class="ring-fill-upcoming" cx="42" cy="42" r="${r}" stroke-dasharray="${upLen} ${C}" stroke-dashoffset="${-(doneLen + soonLen)}" />`
+						: ''
+				}
+			</svg>
+			<div class="ring-center">
+				<span class="ring-num">${total}</span>
+				<span class="ring-lbl">Tasks</span>
 			</div>
-			<select id="sbCourseSelect" class="course-select" style="width:100%;max-width:none;" aria-label="Course">
-				${state.courses
-					.map(
-						(c) =>
-							`<option value="${c.id}" ${c.id === course.id ? 'selected' : ''}>${esc(c.code)} — ${esc(c.name)}</option>`
-					)
-					.join('')}
-			</select>
-		</div>
-
-		<div>
-			<div class="sidebar-section-head" style="margin-bottom: 8px;">
-				<span class="sidebar-label">Academic Years</span>
-				${rep ? `<button type="button" class="btn btn-sm btn-tonal" id="sbAddYearBtn">+ Year</button>` : ''}
-			</div>
-
-			${
-				years.length === 0
-					? `<p class="field-hint" style="padding: 0 6px;">No academic years yet.</p>`
-					: years
-							.map((y) => {
-								const sems = y.semesters || [];
-								return `
-									<div class="year-group">
-										<div class="year-row">
-											<button type="button" class="year-title-btn" data-select-year="${y.id}">${esc(y.label)}</button>
-											${
-												rep
-													? `<div class="inline-crud">
-														<button type="button" class="icon-btn icon-btn-sm" data-add-sem="${y.id}" title="Add semester to ${esc(y.label)}" aria-label="Add semester">+</button>
-														<button type="button" class="icon-btn icon-btn-sm" data-edit-year="${y.id}" title="Edit ${esc(y.label)}" aria-label="Edit academic year">✎</button>
-														<button type="button" class="icon-btn icon-btn-sm" data-del-year="${y.id}" title="Delete ${esc(y.label)}" aria-label="Delete academic year">×</button>
-													</div>`
-													: ''
-											}
-										</div>
-										<ul class="sem-list">
-											${
-												sems.length === 0
-													? `<li class="field-hint" style="padding: 4px 12px;">No semesters</li>`
-													: sems
-															.map((s) => {
-																const isActive = s.id === state.selectedSemesterId;
-																const unitCount = (s.units || []).length;
-																return `
-																	<li class="sem-item">
-																		<button type="button" class="sem-btn ${isActive ? 'active' : ''}" data-select-sem="${s.id}" data-parent-year="${y.id}" aria-current="${isActive ? 'page' : 'false'}">
-																			<span>${esc(s.label)}</span>
-																			<span class="sem-count">${unitCount} ${unitCount === 1 ? 'unit' : 'units'}</span>
-																		</button>
-																		${
-																			rep
-																				? `<div class="inline-crud">
-																					<button type="button" class="icon-btn icon-btn-sm" data-edit-sem="${s.id}" title="Edit semester" aria-label="Edit semester">✎</button>
-																					<button type="button" class="icon-btn icon-btn-sm" data-del-sem="${s.id}" title="Delete semester" aria-label="Delete semester">×</button>
-																				</div>`
-																				: ''
-																		}
-																	</li>
-																`;
-															})
-															.join('')
-											}
-										</ul>
-									</div>
-								`;
-							})
-							.join('')
-			}
 		</div>
 	`;
-
-	$('#sbCourseSelect')?.addEventListener('change', (e) => {
-		state.selectedUnitId = null;
-		state.selectedYearId = null;
-		state.selectedSemesterId = null;
-		loadOverview(Number(e.target.value));
-	});
-	$('#sbAddCourseBtn')?.addEventListener('click', () => openCourseModal());
-	$('#sbEditCourseBtn')?.addEventListener('click', () => openCourseModal(course));
-	$('#sbDeleteCourseBtn')?.addEventListener('click', () => confirmDeleteCourse(course));
-	$('#sbAddYearBtn')?.addEventListener('click', () => openYearModal(course.id));
-
-	el.querySelectorAll('[data-select-year]').forEach((btn) => {
-		btn.addEventListener('click', () => {
-			const yid = Number(btn.dataset.selectYear);
-			state.selectedYearId = yid;
-			const yr = years.find((y) => y.id === yid);
-			state.selectedSemesterId = yr?.semesters?.[0]?.id ?? null;
-			state.selectedUnitId = null;
-			setSidebarOpen(false);
-			renderAll();
-		});
-	});
-
-	el.querySelectorAll('[data-select-sem]').forEach((btn) => {
-		btn.addEventListener('click', () => {
-			state.selectedYearId = Number(btn.dataset.parentYear);
-			state.selectedSemesterId = Number(btn.dataset.selectSem);
-			state.selectedUnitId = null;
-			setSidebarOpen(false);
-			renderAll();
-		});
-	});
-
-	el.querySelectorAll('[data-add-sem]').forEach((btn) => {
-		btn.addEventListener('click', () => openSemesterModal(Number(btn.dataset.addSem)));
-	});
-	el.querySelectorAll('[data-edit-year]').forEach((btn) => {
-		btn.addEventListener('click', () => {
-			const y = years.find((item) => item.id === Number(btn.dataset.editYear));
-			if (y) openYearModal(course.id, y);
-		});
-	});
-	el.querySelectorAll('[data-del-year]').forEach((btn) => {
-		btn.addEventListener('click', () => {
-			const y = years.find((item) => item.id === Number(btn.dataset.delYear));
-			if (y) confirmDeleteYear(y);
-		});
-	});
-	el.querySelectorAll('[data-edit-sem]').forEach((btn) => {
-		btn.addEventListener('click', () => {
-			const sid = Number(btn.dataset.editSem);
-			for (const y of years) {
-				const s = (y.semesters || []).find((item) => item.id === sid);
-				if (s) {
-					openSemesterModal(y.id, s);
-					break;
-				}
-			}
-		});
-	});
-	el.querySelectorAll('[data-del-sem]').forEach((btn) => {
-		btn.addEventListener('click', () => {
-			const sid = Number(btn.dataset.delSem);
-			for (const y of years) {
-				const s = (y.semesters || []).find((item) => item.id === sid);
-				if (s) {
-					confirmDeleteSemester(s);
-					break;
-				}
-			}
-		});
-	});
 }
+
+function renderMatrixSlot(items, unitId, defaultType, defaultTitleHint) {
+	const rep = isClassRep();
+	if (!items || items.length === 0) {
+		if (rep) {
+			return `<button type="button" class="slot-empty" data-slot-add="${unitId}" data-slot-type="${defaultType}" data-slot-hint="${esc(defaultTitleHint)}">+ Add</button>`;
+		}
+		return `<div class="slot-empty">—</div>`;
+	}
+	return items
+		.map((item) => {
+			const info = getDeadlineInfo(item.deadline);
+			return `
+				<button type="button" class="slot-pill ${info.slotCls}" data-open-assessment="${item.id}" title="${esc(item.title)} (${MODE_LABELS[item.mode] || item.mode})">
+					<span class="slot-main">${esc(info.short)}</span>
+					<span class="slot-mode">${MODE_LABELS[item.mode] || item.mode}${item.has_attachment ? ' · File' : ''}</span>
+				</button>
+			`;
+		})
+		.join('');
+}
+
+/* ================= MAIN SINGLE-YEAR / SINGLE-SEMESTER VIEW ================= */
 
 function renderMain() {
 	const root = $('#mainView');
@@ -449,12 +406,12 @@ function renderMain() {
 	if (!course) {
 		root.innerHTML = `
 			<div class="empty-state">
-				<h2>Welcome to UniTrack</h2>
-				<p>No courses have been created yet.</p>
+				<h2>No Course Yet</h2>
+				<p>Create a course to start tracking assignments, CATs, and exams.</p>
 				${
 					rep
-						? `<button type="button" class="btn btn-primary" id="emptyCreateCourse">Create First Course</button>`
-						: `<button type="button" class="btn btn-primary" id="emptyLoginBtn">Sign in as Class Rep</button>`
+						? `<button type="button" class="btn btn-primary" id="emptyCreateCourse">Add Course</button>`
+						: `<button type="button" class="btn btn-primary" id="emptyLoginBtn">Class Rep Sign In</button>`
 				}
 			</div>
 		`;
@@ -463,11 +420,13 @@ function renderMain() {
 		return;
 	}
 
+	const years = course.academic_years || [];
 	const year = getSelectedYear();
+	const sems = year?.semesters || [];
 	const sem = getSelectedSemester();
 	const units = sem?.units || [];
 
-	// Flatten assessments in the active semester with unit metadata attached
+	// Gather assessments ONLY for the single selected year & single selected semester
 	const allAssessments = [];
 	for (const u of units) {
 		for (const a of u.assessments || []) {
@@ -476,10 +435,15 @@ function renderMain() {
 	}
 	allAssessments.sort((a, b) => new Date(a.deadline) - new Date(b.deadline));
 
-	const upcoming = allAssessments.filter((a) => new Date(a.deadline).getTime() >= Date.now());
-	const catsCount = allAssessments.filter((a) => a.type === 'cat').length;
-	const assignmentsCount = allAssessments.filter((a) => a.type === 'assignment').length;
-	const examsCount = allAssessments.filter((a) => a.type === 'exam').length;
+	const doneItems = allAssessments.filter((a) => getDeadlineInfo(a.deadline).bucket === 'done');
+	const soonItems = allAssessments.filter((a) => getDeadlineInfo(a.deadline).bucket === 'soon');
+	const upcomingOnly = allAssessments.filter((a) => getDeadlineInfo(a.deadline).bucket === 'upcoming');
+	const upcomingAll = allAssessments.filter((a) => new Date(a.deadline).getTime() >= Date.now());
+
+	const assignCount = allAssessments.filter((a) => a.type === 'assignment').length;
+	const catCount = allAssessments.filter((a) => a.type === 'cat').length;
+	const examCount = allAssessments.filter((a) => a.type === 'exam').length;
+	const totalA = Math.max(1, allAssessments.length);
 
 	const q = state.searchQuery.trim().toLowerCase();
 	const filteredAssessments = allAssessments.filter((a) => {
@@ -494,112 +458,165 @@ function renderMain() {
 	});
 
 	const selectedUnit = units.find((u) => u.id === state.selectedUnitId) || null;
-	const years = course.academic_years || [];
 
 	root.innerHTML = `
-		<!-- Course & Period Header -->
-		<section class="course-header">
+		<!-- Course Header -->
+		<section class="hero-header">
 			<div>
-				<p class="course-kicker">${esc(course.code)}${course.institution ? ` · ${esc(course.institution)}` : ''}</p>
+				<p class="course-eyebrow">${esc(course.code)}${course.institution ? ` · ${esc(course.institution)}` : ''}</p>
 				<h1>${esc(course.name)}</h1>
-				<p class="course-desc">
-					${year && sem ? `${esc(year.label)} · ${esc(sem.label)}` : 'Select or create an academic year and semester'}
-					${course.description ? ` — ${esc(course.description)}` : ''}
-				</p>
 			</div>
-			<div class="header-actions">
+			<div class="hero-actions">
+				${
+					state.courses.length > 1
+						? `<select id="mobileCourseSelect" class="course-select mobile-course-select" aria-label="Course">
+							${state.courses.map((c) => `<option value="${c.id}" ${c.id === course.id ? 'selected' : ''}>${esc(c.code)} — ${esc(c.name)}</option>`).join('')}
+						</select>`
+						: ''
+				}
 				${
 					canUpload() && units.length > 0
 						? `<button type="button" class="btn btn-primary" id="heroUploadBtn">+ Upload CAT / Assignment</button>`
 						: ''
 				}
 				${rep && sem ? `<button type="button" class="btn btn-tonal" id="heroAddUnitBtn">+ Add Unit</button>` : ''}
-				${rep && !year ? `<button type="button" class="btn btn-primary" id="heroAddYearBtn">+ Add Year</button>` : ''}
-				${rep && year && !sem ? `<button type="button" class="btn btn-primary" id="heroAddSemBtn">+ Add Semester</button>` : ''}
 			</div>
 		</section>
 
-		<!-- Mobile Year/Semester Selectors -->
-		${
-			years.length > 0
-				? `<div class="mobile-period-bar">
-					<select id="mobileYearSelect" aria-label="Academic year">
-						${years.map((y) => `<option value="${y.id}" ${y.id === year?.id ? 'selected' : ''}>${esc(y.label)}</option>`).join('')}
-					</select>
-					${
-						year && (year.semesters || []).length > 0
-							? `<select id="mobileSemSelect" aria-label="Semester">
-								${year.semesters.map((s) => `<option value="${s.id}" ${s.id === sem?.id ? 'selected' : ''}>${esc(s.label)}</option>`).join('')}
-							</select>`
-							: ''
-					}
-				</div>`
-				: ''
-		}
+		<!-- Single-Year & Single-Semester Switcher -->
+		<section class="period-switcher" aria-label="Academic year and semester">
+			<div class="period-group">
+				<span class="period-label">Academic Year</span>
+				${
+					years.length > 0
+						? `<div class="segmented" role="tablist" aria-label="Select academic year">
+							${years
+								.map(
+									(y) =>
+										`<button type="button" role="tab" aria-selected="${y.id === year?.id}" class="seg-btn ${y.id === year?.id ? 'active' : ''}" data-pick-year="${y.id}">${esc(y.label)}</button>`
+								)
+								.join('')}
+						</div>`
+						: `<span class="visual-sub">No years yet</span>`
+				}
+				${
+					rep
+						? `<div class="inline-crud">
+							<button type="button" class="icon-btn icon-btn-sm" id="addYearBtn" title="Add academic year" aria-label="Add academic year">+</button>
+							${year ? `<button type="button" class="icon-btn icon-btn-sm" id="editYearBtn" title="Edit ${esc(year.label)}" aria-label="Edit academic year">✎</button>` : ''}
+							${year ? `<button type="button" class="icon-btn icon-btn-sm" id="delYearBtn" title="Delete ${esc(year.label)}" aria-label="Delete academic year">×</button>` : ''}
+						</div>`
+						: ''
+				}
+			</div>
 
-		<!-- Summary Stats -->
-		<section class="stats-strip" aria-label="Semester overview">
-			<div class="stat-item">
-				<div class="stat-val">${units.length}</div>
-				<div class="stat-label">Units in semester</div>
-			</div>
-			<div class="stat-item">
-				<div class="stat-val">${assignmentsCount}</div>
-				<div class="stat-label">Assignments</div>
-			</div>
-			<div class="stat-item">
-				<div class="stat-val">${catsCount}</div>
-				<div class="stat-label">CATs</div>
-			</div>
-			<div class="stat-item">
-				<div class="stat-val">${examsCount}</div>
-				<div class="stat-label">Exams</div>
+			<div class="period-group">
+				<span class="period-label">Semester</span>
+				${
+					sems.length > 0
+						? `<div class="segmented" role="tablist" aria-label="Select semester">
+							${sems
+								.map(
+									(s) =>
+										`<button type="button" role="tab" aria-selected="${s.id === sem?.id}" class="seg-btn ${s.id === sem?.id ? 'active' : ''}" data-pick-sem="${s.id}">${esc(s.label)}</button>`
+								)
+								.join('')}
+						</div>`
+						: `<span class="visual-sub">No semesters</span>`
+				}
+				${
+					rep && year
+						? `<div class="inline-crud">
+							<button type="button" class="icon-btn icon-btn-sm" id="addSemBtn" title="Add semester" aria-label="Add semester">+</button>
+							${sem ? `<button type="button" class="icon-btn icon-btn-sm" id="editSemBtn" title="Edit ${esc(sem.label)}" aria-label="Edit semester">✎</button>` : ''}
+							${sem ? `<button type="button" class="icon-btn icon-btn-sm" id="delSemBtn" title="Delete ${esc(sem.label)}" aria-label="Delete semester">×</button>` : ''}
+						</div>`
+						: ''
+				}
 			</div>
 		</section>
 
-		<!-- Upcoming Deadlines -->
-		<section class="section-block" id="sec-deadlines">
-			<div class="section-head">
-				<div>
-					<h2>Upcoming Deadlines</h2>
-					<span class="section-sub">${upcoming.length} upcoming in ${sem ? esc(sem.label) : 'semester'}</span>
+		<!-- Visual Tracking Dashboard (Semester Progress + Upcoming Timeline) -->
+		<section class="visual-overview" id="sec-timeline">
+			<div class="visual-card">
+				<div class="visual-card-head">
+					<h2>${year && sem ? `${esc(year.label)} · ${esc(sem.label)}` : 'Semester Progress'}</h2>
+					<span class="visual-sub">${units.length} ${units.length === 1 ? 'unit' : 'units'}</span>
+				</div>
+
+				<div class="progress-hero">
+					${renderProgressRing(doneItems.length, soonItems.length, upcomingOnly.length)}
+					<div class="legend-stack">
+						<div class="legend-row">
+							<span class="legend-left"><span class="dot dot-soon"></span>Due within 7 days</span>
+							<strong>${soonItems.length}</strong>
+						</div>
+						<div class="legend-row">
+							<span class="legend-left"><span class="dot dot-upcoming"></span>Later this semester</span>
+							<strong>${upcomingOnly.length}</strong>
+						</div>
+						<div class="legend-row">
+							<span class="legend-left"><span class="dot dot-done"></span>Completed / Past</span>
+							<strong>${doneItems.length}</strong>
+						</div>
+					</div>
+				</div>
+
+				<div class="type-bar-wrap">
+					<div class="stacked-bar" aria-hidden="true">
+						${assignCount > 0 ? `<span class="sb-seg sb-assign" style="width:${(assignCount / totalA) * 100}%"></span>` : ''}
+						${catCount > 0 ? `<span class="sb-seg sb-cat" style="width:${(catCount / totalA) * 100}%"></span>` : ''}
+						${examCount > 0 ? `<span class="sb-seg sb-exam" style="width:${(examCount / totalA) * 100}%"></span>` : ''}
+					</div>
+					<div class="type-counts">
+						<span><strong>${assignCount}</strong> Assignments</span>
+						<span><strong>${catCount}</strong> CATs</span>
+						<span><strong>${examCount}</strong> Exams</span>
+					</div>
 				</div>
 			</div>
-			${
-				upcoming.length === 0
-					? `<div class="empty-state">No upcoming deadlines scheduled for this semester.</div>`
-					: `<div class="deadlines-grid">
-						${upcoming
-							.slice(0, 6)
-							.map((a) => {
-								const dl = getDeadlineStatus(a.deadline);
-								return `
-									<button type="button" class="deadline-card" data-open-assessment="${a.id}">
-										<div class="deadline-top">
-											<span class="badge badge-${a.type}">${TYPE_LABELS[a.type] || a.type}</span>
-											<span class="badge ${dl.cls}">${esc(dl.label)}</span>
-										</div>
-										<div class="deadline-title">${esc(a.title)}</div>
-										<div class="deadline-meta">
-											<span><strong>${esc(a.unit.code)}</strong> · ${MODE_LABELS[a.mode] || a.mode}</span>
-											<span>${esc(formatDateTime(a.deadline))}</span>
-										</div>
-									</button>
-								`;
-							})
-							.join('')}
-					</div>`
-			}
+
+			<div class="visual-card">
+				<div class="visual-card-head">
+					<h2>Next Deadlines</h2>
+					<span class="visual-sub">${upcomingAll.length} upcoming</span>
+				</div>
+				${
+					upcomingAll.length === 0
+						? `<div class="empty-state" style="margin:auto 0;">All clear for this semester.</div>`
+						: `<div class="timeline-list">
+							${upcomingAll
+								.slice(0, 4)
+								.map((a) => {
+									const info = getDeadlineInfo(a.deadline);
+									return `
+										<button type="button" class="tl-item" data-open-assessment="${a.id}">
+											<span class="tl-countdown ${info.tlCls}">${esc(info.short)}</span>
+											<span class="tl-body">
+												<span class="tl-title">${esc(a.title)}</span>
+												<span class="tl-meta"><strong>${esc(a.unit.code)}</strong> · ${esc(formatDateTime(a.deadline))}</span>
+											</span>
+											<span class="tl-right">
+												<span class="badge badge-${a.type}">${TYPE_LABELS[a.type] || a.type}</span>
+												<span class="badge badge-${a.mode}">${MODE_LABELS[a.mode] || a.mode}</span>
+											</span>
+										</button>
+									`;
+								})
+								.join('')}
+						</div>`
+				}
+			</div>
 		</section>
 
-		<!-- Semester Units -->
-		<section class="section-block" id="sec-units">
+		<!-- Visual Unit Assessment Tracker Matrix -->
+		<section class="section-block" id="sec-tracker">
 			<div class="section-head">
 				<div>
-					<h2>Units (${units.length})</h2>
-					<span class="section-sub">Click a unit to filter its assignments, CATs, and exams</span>
+					<h2>Unit Tracker</h2>
+					<span class="section-sub">Tap any slot to view details, or tap a unit to filter tasks below</span>
 				</div>
-				<div class="header-actions">
+				<div class="hero-actions">
 					${
 						selectedUnit
 							? `<button type="button" class="btn btn-sm btn-outline" id="clearUnitFilterBtn">Show all units</button>`
@@ -612,38 +629,60 @@ function renderMain() {
 			${
 				units.length === 0
 					? `<div class="empty-state">No units added to ${sem ? esc(sem.label) : 'this semester'} yet.</div>`
-					: `<div class="units-grid">
+					: `<div class="matrix-wrap">
+						<div class="matrix-header" aria-hidden="true">
+							<span>Unit &amp; Lecturer</span>
+							<span>Assignments</span>
+							<span>CAT 1</span>
+							<span>CAT 2</span>
+							<span>End-Sem Exam</span>
+						</div>
 						${units
 							.map((u) => {
-								const uAssess = u.assessments || [];
-								const uAssn = uAssess.filter((x) => x.type === 'assignment').length;
-								const uCats = uAssess.filter((x) => x.type === 'cat').length;
-								const uExams = uAssess.filter((x) => x.type === 'exam').length;
+								const list = u.assessments || [];
+								const assigns = list.filter((x) => x.type === 'assignment');
+								const cats = list.filter((x) => x.type === 'cat');
+								const exams = list.filter((x) => x.type === 'exam');
+								const cat1 = cats[0] ? [cats[0]] : [];
+								const cat2 = cats.slice(1);
 								const isSel = u.id === state.selectedUnitId;
+
 								return `
-									<article class="unit-card ${isSel ? 'selected' : ''}">
-										<div class="unit-card-head">
-											<span class="unit-code">${esc(u.code)}</span>
-											${
-												rep
-													? `<div class="inline-crud">
-														<button type="button" class="icon-btn icon-btn-sm" data-upload-for-unit="${u.id}" title="Upload CAT/Assignment for ${esc(u.code)}" aria-label="Upload for ${esc(u.code)}">+</button>
-														<button type="button" class="icon-btn icon-btn-sm" data-edit-unit="${u.id}" title="Edit ${esc(u.code)}" aria-label="Edit unit">✎</button>
-														<button type="button" class="icon-btn icon-btn-sm" data-del-unit="${u.id}" title="Delete ${esc(u.code)}" aria-label="Delete unit">×</button>
-													</div>`
-													: ''
-											}
+									<div class="matrix-row ${isSel ? 'selected' : ''}">
+										<div class="matrix-unit-col">
+											<div class="matrix-unit-top">
+												<span class="unit-code">${esc(u.code)}</span>
+												${
+													rep
+														? `<div class="inline-crud">
+															<button type="button" class="icon-btn icon-btn-sm" data-upload-for-unit="${u.id}" title="Upload for ${esc(u.code)}" aria-label="Upload for ${esc(u.code)}">+</button>
+															<button type="button" class="icon-btn icon-btn-sm" data-edit-unit="${u.id}" title="Edit ${esc(u.code)}" aria-label="Edit unit">✎</button>
+															<button type="button" class="icon-btn icon-btn-sm" data-del-unit="${u.id}" title="Delete ${esc(u.code)}" aria-label="Delete unit">×</button>
+														</div>`
+														: ''
+												}
+											</div>
+											<button type="button" class="unit-title-btn" data-filter-unit="${u.id}">${esc(u.title)}</button>
+											<p class="unit-lec">${esc(u.lecturer)}</p>
 										</div>
-										<button type="button" class="unit-title-btn" data-filter-unit="${u.id}">${esc(u.title)}</button>
-										<p class="unit-lec">Lec: ${esc(u.lecturer)}</p>
-										<div class="unit-counts">
-											<span>${uAssn} ${uAssn === 1 ? 'Assignment' : 'Assignments'}</span>
-											<span>·</span>
-											<span>${uCats} ${uCats === 1 ? 'CAT' : 'CATs'}</span>
-											<span>·</span>
-											<span>${uExams} ${uExams === 1 ? 'Exam' : 'Exams'}</span>
+
+										<div class="matrix-cell">
+											<span class="cell-mobile-label">Assignments</span>
+											${renderMatrixSlot(assigns, u.id, 'assignment', 'Assignment 1')}
 										</div>
-									</article>
+										<div class="matrix-cell">
+											<span class="cell-mobile-label">CAT 1</span>
+											${renderMatrixSlot(cat1, u.id, 'cat', 'CAT 1')}
+										</div>
+										<div class="matrix-cell">
+											<span class="cell-mobile-label">CAT 2</span>
+											${renderMatrixSlot(cat2, u.id, 'cat', 'CAT 2')}
+										</div>
+										<div class="matrix-cell">
+											<span class="cell-mobile-label">Exam</span>
+											${renderMatrixSlot(exams, u.id, 'exam', `End-of-Semester Exam — ${u.code}`)}
+										</div>
+									</div>
 								`;
 							})
 							.join('')}
@@ -651,18 +690,15 @@ function renderMain() {
 			}
 		</section>
 
-		<!-- Assignments, CATs & Exams Board -->
+		<!-- Detailed Assessments List -->
 		<section class="section-block" id="sec-assessments">
 			<div class="section-head">
 				<div>
-					<h2>
-						${selectedUnit ? `${esc(selectedUnit.code)} — ${esc(selectedUnit.title)}` : 'Assignments, CATs & Exams'}
-					</h2>
-					<span class="section-sub">Showing ${filteredAssessments.length} of ${allAssessments.length} items</span>
+					<h2>${selectedUnit ? `${esc(selectedUnit.code)} — ${esc(selectedUnit.title)}` : 'All Assignments, CATs & Exams'}</h2>
 				</div>
 				${
 					canUpload() && units.length > 0
-						? `<button type="button" class="btn btn-sm btn-primary" id="secUploadBtn">+ Upload Assessment</button>`
+						? `<button type="button" class="btn btn-sm btn-primary" id="secUploadBtn">+ Upload</button>`
 						: ''
 				}
 			</div>
@@ -672,12 +708,12 @@ function renderMain() {
 					type="search"
 					id="assessmentSearch"
 					class="search-input"
-					placeholder="Search title, unit, lecturer..."
+					placeholder="Search unit, lecturer, or title..."
 					value="${esc(state.searchQuery)}"
 					aria-label="Search assessments"
 				/>
 
-				<div class="chip-row" role="group" aria-label="Filter by assessment type">
+				<div class="chip-row" role="group" aria-label="Filter by type">
 					${[
 						['all', 'All'],
 						['assignment', 'Assignments'],
@@ -708,11 +744,13 @@ function renderMain() {
 
 			${
 				filteredAssessments.length === 0
-					? `<div class="empty-state">No assessments match your current filters.</div>`
+					? `<div class="empty-state">No tasks match your filters.</div>`
 					: `<div class="assessments-list">
 						${filteredAssessments
 							.map((a) => {
-								const dl = getDeadlineStatus(a.deadline);
+								const info = getDeadlineInfo(a.deadline);
+								const isUrl = /^https?:\/\//i.test(a.venue_or_link || '');
+								const venueLabel = isUrl ? 'Online portal' : a.venue_or_link;
 								return `
 									<article class="assessment-row">
 										<div class="assessment-main">
@@ -723,26 +761,26 @@ function renderMain() {
 											</div>
 											<button type="button" class="assessment-title-btn" data-open-assessment="${a.id}">${esc(a.title)}</button>
 											<p class="assessment-sub">
-												${a.venue_or_link ? `${esc(a.venue_or_link)} · ` : ''}${a.instructions ? esc(a.instructions.slice(0, 110)) + (a.instructions.length > 110 ? '…' : '') : 'Tap to view details'}
+												${venueLabel ? `${esc(venueLabel)}${a.instructions ? ' · ' : ''}` : ''}${a.instructions ? esc(a.instructions.slice(0, 100)) + (a.instructions.length > 100 ? '…' : '') : ''}
 											</p>
 										</div>
 
 										<div class="assessment-deadline-col">
 											<span class="deadline-exact">${esc(formatDateTime(a.deadline))}</span>
-											<span class="badge ${dl.cls}">${esc(dl.label)}</span>
+											<span class="badge ${info.badgeCls}">${esc(info.label)}</span>
 										</div>
 
 										<div class="assessment-actions">
 											${
 												a.has_attachment
-													? `<a class="btn btn-sm btn-tonal" href="${esc(a.attachment_url)}" download="${esc(a.attachment_name)}" title="Download ${esc(a.attachment_name)}">File (${formatBytes(a.attachment_size)})</a>`
+													? `<a class="btn btn-sm btn-tonal" href="${esc(a.attachment_url)}" download="${esc(a.attachment_name)}">Download</a>`
 													: ''
 											}
-											<button type="button" class="btn btn-sm btn-outline" data-open-assessment="${a.id}">View</button>
+											<button type="button" class="btn btn-sm btn-outline" data-open-assessment="${a.id}">Details</button>
 											${
 												rep
-													? `<button type="button" class="icon-btn icon-btn-sm" data-edit-assessment="${a.id}" title="Edit assessment" aria-label="Edit assessment">✎</button>
-													   <button type="button" class="icon-btn icon-btn-sm" data-del-assessment="${a.id}" title="Delete assessment" aria-label="Delete assessment">×</button>`
+													? `<button type="button" class="icon-btn icon-btn-sm" data-edit-assessment="${a.id}" title="Edit" aria-label="Edit">✎</button>
+													   <button type="button" class="icon-btn icon-btn-sm" data-del-assessment="${a.id}" title="Delete" aria-label="Delete">×</button>`
 													: ''
 											}
 										</div>
@@ -755,29 +793,49 @@ function renderMain() {
 		</section>
 	`;
 
-	// Wire event handlers
+	// Wire period switcher (single active year + single active semester)
+	root.querySelectorAll('[data-pick-year]').forEach((btn) => {
+		btn.addEventListener('click', () => {
+			state.selectedYearId = Number(btn.dataset.pickYear);
+			const nextYr = getSelectedYear();
+			const popSem = (nextYr?.semesters || []).find((s) => (s.units || []).length > 0);
+			state.selectedSemesterId = (popSem || nextYr?.semesters?.[0])?.id ?? null;
+			state.selectedUnitId = null;
+			persistSelection();
+			renderAll();
+		});
+	});
+
+	root.querySelectorAll('[data-pick-sem]').forEach((btn) => {
+		btn.addEventListener('click', () => {
+			state.selectedSemesterId = Number(btn.dataset.pickSem);
+			state.selectedUnitId = null;
+			persistSelection();
+			renderAll();
+		});
+	});
+
+	$('#mobileCourseSelect')?.addEventListener('change', (e) => {
+		state.selectedUnitId = null;
+		state.selectedYearId = null;
+		state.selectedSemesterId = null;
+		loadOverview(Number(e.target.value));
+	});
+
+	$('#addYearBtn')?.addEventListener('click', () => openYearModal(course.id));
+	$('#editYearBtn')?.addEventListener('click', () => year && openYearModal(course.id, year));
+	$('#delYearBtn')?.addEventListener('click', () => year && confirmDeleteYear(year));
+	$('#addSemBtn')?.addEventListener('click', () => year && openSemesterModal(year.id));
+	$('#editSemBtn')?.addEventListener('click', () => year && sem && openSemesterModal(year.id, sem));
+	$('#delSemBtn')?.addEventListener('click', () => sem && confirmDeleteSemester(sem));
+
 	$('#heroUploadBtn')?.addEventListener('click', () => openAssessmentModal(state.selectedUnitId));
 	$('#secUploadBtn')?.addEventListener('click', () => openAssessmentModal(state.selectedUnitId));
 	$('#heroAddUnitBtn')?.addEventListener('click', () => sem && openUnitModal(sem.id));
 	$('#secAddUnitBtn')?.addEventListener('click', () => sem && openUnitModal(sem.id));
-	$('#heroAddYearBtn')?.addEventListener('click', () => openYearModal(course.id));
-	$('#heroAddSemBtn')?.addEventListener('click', () => year && openSemesterModal(year.id));
 	$('#clearUnitFilterBtn')?.addEventListener('click', () => {
 		state.selectedUnitId = null;
 		renderMain();
-	});
-
-	$('#mobileYearSelect')?.addEventListener('change', (e) => {
-		state.selectedYearId = Number(e.target.value);
-		const yr = getSelectedYear();
-		state.selectedSemesterId = yr?.semesters?.[0]?.id ?? null;
-		state.selectedUnitId = null;
-		renderAll();
-	});
-	$('#mobileSemSelect')?.addEventListener('change', (e) => {
-		state.selectedSemesterId = Number(e.target.value);
-		state.selectedUnitId = null;
-		renderAll();
 	});
 
 	$('#assessmentSearch')?.addEventListener('input', (e) => {
@@ -811,6 +869,14 @@ function renderMain() {
 		});
 	});
 
+	root.querySelectorAll('[data-slot-add]').forEach((btn) => {
+		btn.addEventListener('click', () => {
+			openAssessmentModal(Number(btn.dataset.slotAdd), null, {
+				type: btn.dataset.slotType,
+				titleHint: btn.dataset.slotHint
+			});
+		});
+	});
 	root.querySelectorAll('[data-upload-for-unit]').forEach((btn) => {
 		btn.addEventListener('click', () => openAssessmentModal(Number(btn.dataset.uploadForUnit)));
 	});
@@ -849,7 +915,6 @@ function renderMain() {
 
 function renderAll() {
 	renderTopbar();
-	renderSidebar();
 	renderMain();
 }
 
@@ -859,12 +924,12 @@ function openLoginModal() {
 	openModal(
 		'Class Rep Sign In',
 		`
-		<p class="field-hint" style="margin:0;">Students can browse and download everything without an account. Sign in with a class-rep account to add or edit years, semesters, units, CATs, and assignments.</p>
+		<p class="field-hint" style="margin:0;">Sign in to manage courses, units, assignments, CATs, and exams.</p>
 		<form id="loginForm" class="form-grid">
 			<div id="loginErr" class="form-error hidden"></div>
 			<div class="field">
 				<label for="loginIdent">Username or Email</label>
-				<input id="loginIdent" name="identifier" required autocomplete="username" placeholder="classrep" />
+				<input id="loginIdent" name="identifier" required autocomplete="username" />
 			</div>
 			<div class="field">
 				<label for="loginPass">Password</label>
@@ -906,11 +971,11 @@ function openLoginModal() {
 }
 
 async function openAccountsModal() {
-	openModal('Class-Rep Accounts', `<p class="field-hint">Loading accounts...</p>`);
+	openModal('Class Reps', `<p class="field-hint">Loading...</p>`);
 	try {
 		const users = await apiFetch('/api/auth/users');
 		openModal(
-			'Class-Rep Accounts',
+			'Class Reps',
 			`
 			<div class="users-table">
 				${users
@@ -919,7 +984,7 @@ async function openAccountsModal() {
 						<div class="user-row">
 							<div class="user-row-meta">
 								<strong>${esc(u.full_name)}</strong>
-								<span>@${esc(u.username)} · ${esc(u.email)} · ${esc(u.role)}</span>
+								<span>${esc(u.email)} · ${ROLE_LABELS[u.role] || 'Class Rep'}</span>
 							</div>
 							${
 								u.id !== state.user?.id
@@ -931,23 +996,23 @@ async function openAccountsModal() {
 					)
 					.join('')}
 			</div>
-			<h3 style="font-size:0.96rem;margin-top:6px;">Create Class-Rep Account</h3>
+			<h3 style="font-size:0.95rem;margin-top:4px;">Add Class Rep</h3>
 			<form id="createUserForm" class="form-grid">
 				<div id="userErr" class="form-error hidden"></div>
 				<div class="form-row-2">
 					<div class="field">
 						<label for="uUsername">Username</label>
-						<input id="uUsername" name="username" required minlength="3" placeholder="e.g. bbit_rep" />
+						<input id="uUsername" name="username" required minlength="3" />
 					</div>
 					<div class="field">
 						<label for="uFullName">Full Name</label>
-						<input id="uFullName" name="full_name" required placeholder="e.g. Brian Otieno" />
+						<input id="uFullName" name="full_name" required />
 					</div>
 				</div>
 				<div class="form-row-2">
 					<div class="field">
 						<label for="uEmail">Email</label>
-						<input id="uEmail" name="email" type="email" required placeholder="rep@university.ac.ke" />
+						<input id="uEmail" name="email" type="email" required />
 					</div>
 					<div class="field">
 						<label for="uPass">Password</label>
@@ -991,7 +1056,7 @@ async function openAccountsModal() {
 								role: 'class_rep'
 							})
 						});
-						showToast('Class-rep account created');
+						showToast('Account created');
 						openAccountsModal();
 					} catch (err) {
 						errBox.textContent = err.message;
@@ -1016,29 +1081,25 @@ function openCourseModal(existing = null) {
 			<div id="courseErr" class="form-error hidden"></div>
 			<div class="form-row-2">
 				<div class="field">
-					<label for="cCode">Course Code</label>
-					<input id="cCode" name="code" required value="${esc(existing?.code || '')}" placeholder="e.g. BSCS" />
+					<label for="cCode">Code</label>
+					<input id="cCode" name="code" required value="${esc(existing?.code || '')}" placeholder="BSCS" />
 				</div>
 				<div class="field">
-					<label for="cInst">Department / School</label>
-					<input id="cInst" name="institution" value="${esc(existing?.institution || '')}" placeholder="School of Computing" />
+					<label for="cInst">School / Department</label>
+					<input id="cInst" name="institution" value="${esc(existing?.institution || '')}" />
 				</div>
 			</div>
 			<div class="field">
 				<label for="cName">Course Name</label>
 				<input id="cName" name="name" required value="${esc(existing?.name || '')}" placeholder="BSc. Computer Science" />
 			</div>
-			<div class="field">
-				<label for="cDesc">Description</label>
-				<textarea id="cDesc" name="description" placeholder="Optional course notes">${esc(existing?.description || '')}</textarea>
-			</div>
 			<label class="checkbox-row">
 				<input type="checkbox" name="allow_student_uploads" ${existing?.allow_student_uploads ? 'checked' : ''} />
-				<span>Allow students to upload CATs/assignments without signing in</span>
+				<span>Allow classmates to upload CATs &amp; assignments without signing in</span>
 			</label>
 			<div class="modal-actions">
 				<button type="button" class="btn btn-outline" id="cancelCourse">Cancel</button>
-				<button type="submit" class="btn btn-primary">${existing ? 'Save Changes' : 'Create Course'}</button>
+				<button type="submit" class="btn btn-primary">${existing ? 'Save' : 'Create Course'}</button>
 			</div>
 		</form>
 		`,
@@ -1049,18 +1110,16 @@ function openCourseModal(existing = null) {
 				const errBox = body.querySelector('#courseErr');
 				errBox.classList.add('hidden');
 				const fd = new FormData(e.target);
-				const payload = {
-					code: fd.get('code'),
-					name: fd.get('name'),
-					institution: fd.get('institution'),
-					description: fd.get('description'),
-					allow_student_uploads: fd.get('allow_student_uploads') === 'on'
-				};
 				try {
 					const res = await apiFetch(existing ? `/api/courses/${existing.id}` : '/api/courses', {
 						method: existing ? 'PATCH' : 'POST',
 						headers: { 'Content-Type': 'application/json' },
-						body: JSON.stringify(payload)
+						body: JSON.stringify({
+							code: fd.get('code'),
+							name: fd.get('name'),
+							institution: fd.get('institution'),
+							allow_student_uploads: fd.get('allow_student_uploads') === 'on'
+						})
 					});
 					closeModal();
 					showToast(existing ? 'Course updated' : 'Course created');
@@ -1075,7 +1134,7 @@ function openCourseModal(existing = null) {
 }
 
 async function confirmDeleteCourse(course) {
-	if (!confirm(`Delete "${course.code} — ${course.name}" and all its years, semesters, units, and assessments?`)) return;
+	if (!confirm(`Delete "${course.code} — ${course.name}" and all its records?`)) return;
 	try {
 		await apiFetch(`/api/courses/${course.id}`, { method: 'DELETE' });
 		showToast('Course deleted');
@@ -1096,12 +1155,12 @@ function openYearModal(courseId, existing = null) {
 			<div id="yearErr" class="form-error hidden"></div>
 			<div class="form-row-2">
 				<div class="field">
-					<label for="yNum">Year Number (1–4+)</label>
+					<label for="yNum">Year</label>
 					<input id="yNum" name="year_number" type="number" min="1" max="8" required value="${nextNum}" />
 				</div>
 				<div class="field">
 					<label for="yLabel">Label</label>
-					<input id="yLabel" name="label" required value="${esc(existing?.label || `Year ${nextNum}`)}" placeholder="Year 1" />
+					<input id="yLabel" name="label" required value="${esc(existing?.label || `Year ${nextNum}`)}" />
 				</div>
 			</div>
 			<div class="modal-actions">
@@ -1138,7 +1197,7 @@ function openYearModal(courseId, existing = null) {
 					});
 					state.selectedYearId = res.id;
 					closeModal();
-					showToast(existing ? 'Academic year updated' : 'Academic year added');
+					showToast(existing ? 'Year updated' : 'Year added');
 					await loadOverview(courseId);
 				} catch (err) {
 					errBox.textContent = err.message;
@@ -1150,10 +1209,10 @@ function openYearModal(courseId, existing = null) {
 }
 
 async function confirmDeleteYear(year) {
-	if (!confirm(`Delete "${year.label}" and all its semesters, units, and assessments?`)) return;
+	if (!confirm(`Delete "${year.label}" and its semesters and units?`)) return;
 	try {
 		await apiFetch(`/api/years/${year.id}`, { method: 'DELETE' });
-		showToast('Academic year deleted');
+		showToast('Year deleted');
 		await loadOverview(state.selectedCourseId);
 	} catch (err) {
 		showToast(err.message);
@@ -1171,12 +1230,12 @@ function openSemesterModal(yearId, existing = null) {
 			<div id="semErr" class="form-error hidden"></div>
 			<div class="form-row-2">
 				<div class="field">
-					<label for="sNum">Semester Number (1–3)</label>
+					<label for="sNum">Semester</label>
 					<input id="sNum" name="semester_number" type="number" min="1" max="4" required value="${nextNum}" />
 				</div>
 				<div class="field">
 					<label for="sLabel">Label</label>
-					<input id="sLabel" name="label" required value="${esc(existing?.label || `Semester ${nextNum}`)}" placeholder="Semester 1" />
+					<input id="sLabel" name="label" required value="${esc(existing?.label || `Semester ${nextNum}`)}" />
 				</div>
 			</div>
 			<div class="modal-actions">
@@ -1226,7 +1285,7 @@ function openSemesterModal(yearId, existing = null) {
 }
 
 async function confirmDeleteSemester(sem) {
-	if (!confirm(`Delete "${sem.label}" and all its units and assessments?`)) return;
+	if (!confirm(`Delete "${sem.label}" and all its units?`)) return;
 	try {
 		await apiFetch(`/api/semesters/${sem.id}`, { method: 'DELETE' });
 		showToast('Semester deleted');
@@ -1245,16 +1304,16 @@ function openUnitModal(semesterId, existing = null) {
 			<div class="form-row-2">
 				<div class="field">
 					<label for="uCode">Unit Code</label>
-					<input id="uCode" name="code" required value="${esc(existing?.code || '')}" placeholder="e.g. CSC 211" />
+					<input id="uCode" name="code" required value="${esc(existing?.code || '')}" placeholder="CSC 211" />
 				</div>
 				<div class="field">
 					<label for="uLec">Lecturer</label>
-					<input id="uLec" name="lecturer" required value="${esc(existing?.lecturer || '')}" placeholder="e.g. Dr. Amina Ochieng" />
+					<input id="uLec" name="lecturer" required value="${esc(existing?.lecturer || '')}" placeholder="Dr. Amina Ochieng" />
 				</div>
 			</div>
 			<div class="field">
 				<label for="uTitle">Unit Title</label>
-				<input id="uTitle" name="title" required value="${esc(existing?.title || '')}" placeholder="e.g. Data Structures & Algorithms" />
+				<input id="uTitle" name="title" required value="${esc(existing?.title || '')}" placeholder="Data Structures & Algorithms" />
 			</div>
 			<div class="modal-actions">
 				<button type="button" class="btn btn-outline" id="cancelUnit">Cancel</button>
@@ -1293,7 +1352,7 @@ function openUnitModal(semesterId, existing = null) {
 }
 
 async function confirmDeleteUnit(unit) {
-	if (!confirm(`Delete unit "${unit.code} — ${unit.title}" and all its assessments?`)) return;
+	if (!confirm(`Delete "${unit.code} — ${unit.title}" and its tasks?`)) return;
 	try {
 		await apiFetch(`/api/units/${unit.id}`, { method: 'DELETE' });
 		if (state.selectedUnitId === unit.id) state.selectedUnitId = null;
@@ -1304,7 +1363,7 @@ async function confirmDeleteUnit(unit) {
 	}
 }
 
-function openAssessmentModal(defaultUnitId = null, existing = null) {
+function openAssessmentModal(defaultUnitId = null, existing = null, preset = {}) {
 	const sem = getSelectedSemester();
 	const units = sem?.units || [];
 	if (units.length === 0) {
@@ -1312,9 +1371,11 @@ function openAssessmentModal(defaultUnitId = null, existing = null) {
 		return;
 	}
 	const chosenUnitId = existing?.unit_id || defaultUnitId || units[0].id;
+	const chosenType = existing?.type || preset.type || 'assignment';
+	const defaultTitle = existing?.title || (preset.titleHint ? `${preset.titleHint}: ` : '');
 
 	openModal(
-		existing ? 'Edit Assessment' : 'Upload CAT, Assignment or Exam',
+		existing ? 'Edit Task' : 'Upload CAT, Assignment or Exam',
 		`
 		<form id="assessForm" class="form-grid">
 			<div id="assessErr" class="form-error hidden"></div>
@@ -1324,18 +1385,18 @@ function openAssessmentModal(defaultUnitId = null, existing = null) {
 					${units
 						.map(
 							(u) =>
-								`<option value="${u.id}" ${u.id === chosenUnitId ? 'selected' : ''}>${esc(u.code)} — ${esc(u.title)} (${esc(u.lecturer)})</option>`
+								`<option value="${u.id}" ${u.id === chosenUnitId ? 'selected' : ''}>${esc(u.code)} — ${esc(u.title)}</option>`
 						)
 						.join('')}
 				</select>
 			</div>
 			<div class="form-row-2">
 				<div class="field">
-					<label for="aType">Type</label>
+					<label for="aType">Category</label>
 					<select id="aType" name="type" required>
-						<option value="assignment" ${existing?.type === 'assignment' ? 'selected' : ''}>Assignment</option>
-						<option value="cat" ${existing?.type === 'cat' ? 'selected' : ''}>CAT</option>
-						<option value="exam" ${existing?.type === 'exam' ? 'selected' : ''}>End-of-Sem Exam</option>
+						<option value="assignment" ${chosenType === 'assignment' ? 'selected' : ''}>Assignment</option>
+						<option value="cat" ${chosenType === 'cat' ? 'selected' : ''}>CAT</option>
+						<option value="exam" ${chosenType === 'exam' ? 'selected' : ''}>End-of-Sem Exam</option>
 					</select>
 				</div>
 				<div class="field">
@@ -1349,43 +1410,43 @@ function openAssessmentModal(defaultUnitId = null, existing = null) {
 			</div>
 			<div class="field">
 				<label for="aTitle">Title</label>
-				<input id="aTitle" name="title" required value="${esc(existing?.title || '')}" placeholder="e.g. CAT 1: Normalization & SQL Joins" />
+				<input id="aTitle" name="title" required value="${esc(defaultTitle)}" placeholder="CAT 1: Normalization & SQL Joins" />
 			</div>
 			<div class="form-row-2">
 				<div class="field">
-					<label for="aDeadline">Deadline (Date & Time)</label>
+					<label for="aDeadline">Deadline</label>
 					<input id="aDeadline" name="deadline" type="datetime-local" required value="${toLocalInputValue(existing?.deadline)}" />
 				</div>
 				<div class="field">
-					<label for="aVenue">Venue / Submission Link</label>
-					<input id="aVenue" name="venue_or_link" value="${esc(existing?.venue_or_link || '')}" placeholder="LT 2 or LMS link" />
+					<label for="aVenue">Venue or Submission Link</label>
+					<input id="aVenue" name="venue_or_link" value="${esc(existing?.venue_or_link || '')}" placeholder="Room or portal link" />
 				</div>
 			</div>
 			<div class="field">
-				<label for="aNotes">Instructions / Notes</label>
-				<textarea id="aNotes" name="instructions" placeholder="Topics covered, submission rules, materials allowed...">${esc(existing?.instructions || '')}</textarea>
+				<label for="aNotes">Instructions</label>
+				<textarea id="aNotes" name="instructions" placeholder="Topics, submission notes, or requirements">${esc(existing?.instructions || '')}</textarea>
 			</div>
 			${
 				!isClassRep()
 					? `<div class="field">
 						<label for="aUploader">Your Name (optional)</label>
-						<input id="aUploader" name="uploaded_by_name" placeholder="Student name" />
+						<input id="aUploader" name="uploaded_by_name" />
 					</div>`
 					: ''
 			}
 			<div class="field">
-				<label for="aFile">Attachment (PDF, DOCX, Image, ZIP — max 15 MB)</label>
+				<label for="aFile">Attachment (optional)</label>
 				<input id="aFile" name="attachment" type="file" />
 				${
 					existing?.has_attachment
-						? `<span class="field-hint">Current file: <strong>${esc(existing.attachment_name)}</strong> (${formatBytes(existing.attachment_size)})</span>
-						   <label class="checkbox-row"><input type="checkbox" name="remove_attachment" value="true" /><span>Remove existing attachment</span></label>`
+						? `<span class="field-hint">Attached: <strong>${esc(existing.attachment_name)}</strong></span>
+						   <label class="checkbox-row"><input type="checkbox" name="remove_attachment" value="true" /><span>Remove current attachment</span></label>`
 						: ''
 				}
 			</div>
 			<div class="modal-actions">
 				<button type="button" class="btn btn-outline" id="cancelAssess">Cancel</button>
-				<button type="submit" class="btn btn-primary">${existing ? 'Save Changes' : 'Upload Assessment'}</button>
+				<button type="submit" class="btn btn-primary">${existing ? 'Save' : 'Upload'}</button>
 			</div>
 		</form>
 		`,
@@ -1410,7 +1471,7 @@ function openAssessmentModal(defaultUnitId = null, existing = null) {
 						body: fd
 					});
 					closeModal();
-					showToast(existing ? 'Assessment updated' : 'Assessment uploaded');
+					showToast(existing ? 'Saved' : 'Uploaded');
 					await loadOverview(state.selectedCourseId);
 				} catch (err) {
 					errBox.textContent = err.message;
@@ -1425,7 +1486,7 @@ async function confirmDeleteAssessment(item) {
 	if (!confirm(`Delete "${item.title}"?`)) return;
 	try {
 		await apiFetch(`/api/assessments/${item.id}`, { method: 'DELETE' });
-		showToast('Assessment deleted');
+		showToast('Deleted');
 		await loadOverview(state.selectedCourseId);
 	} catch (err) {
 		showToast(err.message);
@@ -1433,7 +1494,7 @@ async function confirmDeleteAssessment(item) {
 }
 
 function openAssessmentDetailModal(a) {
-	const dl = getDeadlineStatus(a.deadline);
+	const info = getDeadlineInfo(a.deadline);
 	const isUrl = /^https?:\/\//i.test(a.venue_or_link || '');
 	openModal(
 		a.title,
@@ -1441,7 +1502,7 @@ function openAssessmentDetailModal(a) {
 		<div class="assessment-badges">
 			<span class="badge badge-${a.type}">${TYPE_LABELS[a.type] || a.type}</span>
 			<span class="badge badge-${a.mode}">${MODE_LABELS[a.mode] || a.mode}</span>
-			<span class="badge ${dl.cls}">${esc(dl.label)}</span>
+			<span class="badge ${info.badgeCls}">${esc(info.label)}</span>
 		</div>
 		<div class="detail-kv">
 			<span class="detail-k">Unit</span>
@@ -1452,18 +1513,18 @@ function openAssessmentDetailModal(a) {
 			<span>${esc(formatDateTime(a.deadline))}</span>
 			${
 				a.venue_or_link
-					? `<span class="detail-k">${a.mode === 'online' ? 'Link / Portal' : 'Venue'}</span>
-					   <span>${isUrl ? `<a href="${esc(a.venue_or_link)}" target="_blank" rel="noopener noreferrer">${esc(a.venue_or_link)}</a>` : esc(a.venue_or_link)}</span>`
+					? `<span class="detail-k">${a.mode === 'online' ? 'Link' : 'Venue'}</span>
+					   <span>${isUrl ? `<a href="${esc(a.venue_or_link)}" target="_blank" rel="noopener noreferrer">Open submission link</a>` : esc(a.venue_or_link)}</span>`
 					: ''
 			}
-			<span class="detail-k">Uploaded by</span>
+			<span class="detail-k">Posted by</span>
 			<span>${esc(a.uploaded_by_name)}</span>
 		</div>
 		${a.instructions ? `<p class="detail-notes">${esc(a.instructions)}</p>` : ''}
 		${
 			a.has_attachment
 				? `<div style="display:flex;gap:8px;flex-wrap:wrap;">
-					<a class="btn btn-primary" href="${esc(a.attachment_url)}" download="${esc(a.attachment_name)}">Download ${esc(a.attachment_name)} (${formatBytes(a.attachment_size)})</a>
+					<a class="btn btn-primary" href="${esc(a.attachment_url)}" download="${esc(a.attachment_name)}">Download Attachment</a>
 					<a class="btn btn-outline" href="${esc(a.attachment_url)}?inline=true" target="_blank" rel="noopener noreferrer">Preview</a>
 				</div>`
 				: ''
@@ -1492,13 +1553,7 @@ function openAssessmentDetailModal(a) {
 	);
 }
 
-/* ================= SHELL EVENTS & BOOTSTRAP ================= */
-
-function setSidebarOpen(open) {
-	state.sidebarOpen = open;
-	$('#sidebar').classList.toggle('open', open);
-	$('#sidebarScrim').classList.toggle('hidden', !open);
-}
+/* ================= SHELL EVENTS & BOOT ================= */
 
 function initShellEvents() {
 	$('#themeToggleBtn').addEventListener('click', () => {
@@ -1510,19 +1565,13 @@ function initShellEvents() {
 		} catch {}
 	});
 
-	$('#menuToggleBtn').addEventListener('click', () => setSidebarOpen(!state.sidebarOpen));
-	$('#sidebarScrim').addEventListener('click', () => setSidebarOpen(false));
 	$('#quickUploadBtn').addEventListener('click', () => openAssessmentModal(state.selectedUnitId));
-
 	$('#modalCloseBtn').addEventListener('click', closeModal);
 	$('#modalBackdrop').addEventListener('click', (e) => {
 		if (e.target === e.currentTarget) closeModal();
 	});
 	window.addEventListener('keydown', (e) => {
-		if (e.key === 'Escape') {
-			closeModal();
-			setSidebarOpen(false);
-		}
+		if (e.key === 'Escape') closeModal();
 	});
 
 	document.querySelectorAll('.mnav-btn').forEach((btn) => {
@@ -1538,13 +1587,13 @@ function initShellEvents() {
 			}
 			document.querySelectorAll('.mnav-btn').forEach((b) => b.classList.remove('active'));
 			btn.classList.add('active');
-			const target = document.getElementById(`sec-${sec}`);
-			target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+			document.getElementById(`sec-${sec}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 		});
 	});
 }
 
 async function boot() {
+	restoreSavedSelection();
 	initShellEvents();
 	await loadAuth();
 	await loadOverview();
